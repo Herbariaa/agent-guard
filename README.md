@@ -1,36 +1,36 @@
 # agent-guard
 
-**给工具调用型 Agent 加一层可审计、可拒绝的运行时护栏**：统一管理工具注册与参数校验、风险分级与白名单、人工审批（fail-closed）、步数/调用/时间/token 预算、只读工具瞬时重试、敏感信息脱敏与 JSONL 审计轨迹。零第三方依赖（核心库只用到标准库），可配合任意 planner / LLM 使用。
+面向工具调用型 Agent 的运行时检查库，提供工具注册与参数校验、风险分级、人工审批、运行预算、重试控制、敏感信息脱敏和 JSONL 审计轨迹。
 
-> 个人开源工程练习项目，演示企业与数据（「星河精密」等）均为虚构合成内容，不来自任何公司或真实业务系统。
+核心库只使用 Python 标准库，可以与任意 planner 或 LLM 客户端配合。示例中的公司、人员和数据均为虚构。
 
-## 为什么做这个项目
+## 背景
 
-Agent 项目 demo 里常见的隐患不是「模型不够聪明」，而是**工具调用没有边界**：
+Agent 在调用工具时经常需要处理以下问题：
 
-- 模型幻觉出一个不存在的工具，或给参数多塞了一个 `api_key`；
-- 一个「发送邮件 / 写数据库」的动作没有人工确认就执行了；
-- 外部接口超时后，对**非幂等写操作**盲目重试，造成重复扣款或重复发送；
-- 循环停不下来，消耗完 token / 调用额度才发现；
-- 出问题后想看「它到底做了什么」，却只有一段复述出来的自然语言，没有可核对的调用记录。
+- 模型给出未注册的工具名，或在参数中传入多余字段；
+- 发送邮件、写数据库等操作没有经过人工确认就执行；
+- 外部接口超时后对非幂等写操作进行重试，产生重复副作用；
+- 循环无法停止，直到耗尽 token 或调用额度；
+- 排查问题时缺少结构化的调用记录。
 
-`agent-guard` 把这些问题收敛到一条强制路径上：**任何工具调用都必须经过 `GuardedAgent`**，顺序是 注册表 → 策略 → 参数校验 → 审批 → 预算 → 重试 → 执行 → 审计轨迹。被拒绝的调用不会执行，而是作为 `ok=False` 的 `Observation` 回传给 planner，让它自行调整或收尾。
+`agent-guard` 在 planner 和工具之间增加一层检查。所有工具调用都通过 `GuardedAgent` 执行，依次经过：注册表 → 策略 → 参数校验 → 审批 → 预算 → 重试 → 执行 → 审计轨迹。被策略拒绝的调用不会执行，而是作为 `ok=False` 的 `Observation` 返回给 planner，由 planner 调整后续动作或结束运行。
 
-## 30 秒上手
+## 安装与快速开始
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-pytest                                         # 27 passed
+pytest                                         # 27 个测试
 
-# 默认场景：拒绝 send_memo 审批 → 备忘录仍生成，但不会外发
+# 默认拒绝 send_memo 审批：生成备忘录，但不发送
 python examples/due_diligence_demo.py
 
-# 审批通过场景：send_memo 执行一次，outbox 收到 1 条
+# 审批通过：send_memo 执行一次，outbox 收到 1 条
 python examples/due_diligence_demo.py --approve-send
 ```
 
-核心用法：
+基本用法：
 
 ```python
 from agent_guard import (
@@ -47,14 +47,14 @@ agent = GuardedAgent(
     planner,                                   # callable(state, tools) -> CallTool | Finish
     policy=Policy(approval_at_or_above=RiskLevel.SIDE_EFFECT, max_retries=2, retry_backoff_s=0.5),
     budget=Budget(max_steps=12, max_tool_calls=8, max_seconds=30, max_tokens=40_000),
-    approval_handler=human_approve,           # 未配置或抛异常 → 一律拒绝
-    trace=trace,                               # trace.write_jsonl("runs/trace.jsonl") 落盘
+    approval_handler=human_approve,           # 未配置或抛异常时按拒绝处理
+    trace=trace,                               # trace.write_jsonl("runs/trace.jsonl")
 )
 result = agent.run("核查星河精密的客户集中度、现金流和处罚情况并生成备忘录")
 print(result.status, result.answer, result.usage)
 ```
 
-不自带 LLM 也可用：`planner` 是一个普通可调用对象；仓库里的演示 planner 是确定性的。要接大模型，使用 `JsonLLMPlanner(llm)`（`llm.generate(system=..., user=...)` 返回 JSON），运行时仍会执行同样完整的护栏检查。
+`planner` 是普通可调用对象，演示中的 planner 是确定性的，不需要 LLM。接入大模型时可使用 `JsonLLMPlanner(llm)`，它要求 `llm.generate(system=..., user=...)` 返回 JSON；所有工具动作仍会经过相同的检查流程。
 
 ## 护栏流程
 
@@ -80,34 +80,32 @@ flowchart TD
     H -->|BudgetExceeded| Y[RunResult budget_exhausted]
 ```
 
-### 具体规则
+### 规则
 
-| 风险等级 | 默认是否可重试 | 示例 |
+| 风险等级 | 默认可重试 | 示例 |
 | --- | --- | --- |
 | `READ_ONLY = 0` | 是 | 检索、读取指标、查询登记信息 |
 | `SIDE_EFFECT = 1` | 否 | 发邮件、写 CRM、提交工单 |
 | `IRREVERSIBLE = 2` | 否 | 删除数据、付款、发布 |
 
-- **策略**：`allowed_tools` / `denied_tools` 白黑名单；`max_risk` 上限；`approval_at_or_above` 审批阈值；`max_retries` 与指数退避 `retry_backoff_s`。
-- **审批 fail-closed**：`approval_handler` 缺失、返回假值或抛异常，均按拒绝处理；审批器收到的是**脱敏后**的参数（`api_key` 等键显示为 `***`），而工具真正执行时拿到的仍是原始参数。
-- **重试只针对「可重试的瞬时错误」**：异常需是 `TransientToolError`（`ToolError.retryable=True`）且 `tool.retryable=True`。默认只有只读工具可重试；写工具即使抛瞬时异常也只执行一次，避免「超时但实际已成功」的重复副作用。每次重试都计入 `max_tool_calls`。
-- **预算**：`max_steps`、`max_tool_calls`、`max_seconds`、`max_tokens`；超限时整个 run 以 `budget_exhausted` 结束，`trace` 中记录被触发的资源与上限，`usage` 给出实际消耗。
-- **失败可适应**：策略拒绝 / 参数不合法 / 重试耗尽 / 未知工具均以 `Observation(error_code=...)` 回传，不抛给 planner；planner 可据此改走本地降级路径。
-- **审计轨迹**：每个事件带 `seq`、UTC `ts`、`run_id`、`kind`；覆盖 `run_started`、`tool_call_requested`、`tool_attempt`、`tool_error`、`approval_requested/resolved`、`tool_result`、`observation`、`budget_exhausted`、`planner_error`、`run_finished`；`TraceRecorder.write_jsonl()` 可追加落盘。长字符串截断、密钥类字段与 `Bearer` token 自动脱敏。
+- **策略**：`allowed_tools` / `denied_tools` 白黑名单，`max_risk` 上限，`approval_at_or_above` 审批阈值，`max_retries` 与指数退避 `retry_backoff_s`。
+- **审批**：`approval_handler` 缺失、返回假值或抛异常时均按拒绝处理。审批器收到的是脱敏后的参数（`api_key` 等键显示为 `***`），工具实际执行时仍使用原始参数。
+- **重试**：只有异常为 `TransientToolError`（`ToolError.retryable=True`）且 `tool.retryable=True` 时才重试。默认只有只读工具可重试；写工具即使抛出瞬时异常也只执行一次。每次重试都计入 `max_tool_calls`。
+- **预算**：`max_steps`、`max_tool_calls`、`max_seconds`、`max_tokens`。超限时整个 run 以 `budget_exhausted` 结束，`trace` 中记录触发的资源与上限，`usage` 给出实际消耗。
+- **错误回传**：策略拒绝、参数不合法、重试耗尽和未知工具都会作为 `Observation(error_code=...)` 返回给 planner，不直接抛出异常。
+- **审计轨迹**：事件包含 `seq`、UTC `ts`、`run_id`、`kind`，覆盖 `run_started`、`tool_call_requested`、`tool_attempt`、`tool_error`、`approval_requested`、`approval_resolved`、`tool_result`、`observation`、`budget_exhausted`、`planner_error`、`run_finished`。长字符串截断到 500 字符，密钥类字段与 `Bearer` token 会递归脱敏，`TraceRecorder.write_jsonl()` 可追加写文件。
 
-## 端到端演示：尽调资料核查助手
+## 示例：尽调资料核查助手
 
-演示脚本：[`examples/due_diligence_demo.py`](examples/due_diligence_demo.py)（虚构公司「星河精密」、本地 6 条证据 + 2 个指标 + 1 个会抖动的外部登记查询）。
+[`examples/due_diligence_demo.py`](examples/due_diligence_demo.py) 使用虚构公司「星河精密」、6 条本地合成证据、2 个财务指标和一个模拟不稳定的外部登记查询，演示上述机制：
 
-它串联了全部机制：
+1. 3 次 `search_evidence` 和 1 次 `get_financial_ratio`（只读），返回结果带 `EV-02`、`FIN-01` 等证据编号；
+2. `query_registry` 前两次抛出 `TransientToolError`，第 3 次成功，`trace` 中记录 2 条 `tool_error` 和 3 条 `tool_attempt`；
+3. 生成带编号的尽调摘要，然后调用 `send_memo`（`SIDE_EFFECT`），触发审批；
+4. 默认审批拒绝：`approval_denied`，outbox 为 0，运行状态仍为 `completed`，回答中注明未发送；
+5. 使用 `--approve-send` 时审批通过：`send_memo` 执行一次，outbox 为 1，`message_id=MSG-001`。
 
-1. 4 次只读检索/指标读取，结果带证据编号（`EV-02`、`FIN-01` …）；
-2. 外部登记接口前两次抛 `TransientToolError`，指数退避（演示中 backoff=0）后第 3 次成功，`trace` 中留下 2 条 `tool_error` 与 3 条 `tool_attempt`；
-3. 生成逐条带编号的尽调摘要后，尝试调用 `send_memo`（`SIDE_EFFECT`），触发审批；
-4. 默认场景审批人拒绝 → `approval_denied`，`outbox` 为 0，但运行仍 `completed`，回答中注明「未发送，备忘录仅保留在本地」；
-5. `--approve-send` 时审批通过 → `send_memo` 执行一次，`outbox` 为 1，`message_id=MSG-001`。
-
-本机实际输出摘要：
+实际输出摘要：
 
 ```text
 # 默认（拒绝发送）
@@ -135,37 +133,33 @@ outbox messages: 1
 ```text
 agent_guard/
   types.py      RiskLevel / ToolOutcome / CallTool / Finish / Observation / RunResult / 异常
-  policy.py     Policy / ApprovalRequest / Budget（并用 BudgetExceeded）
+  policy.py     Policy / ApprovalRequest / Budget
   registry.py   Tool / ToolRegistry / 参数校验
-  runtime.py    GuardedAgent：主循环与 _execute 护栏链路
+  runtime.py    GuardedAgent：主循环与 _execute 检查链路
   trace.py      redact / TraceRecorder（JSONL 导出）
-  planners.py   JsonLLMPlanner（OpenAI 兼容风格 llm.generate 适配）
+  planners.py   JsonLLMPlanner
 examples/due_diligence_demo.py
 tests/          27 个测试
 ```
 
-## 测试覆盖（27 passed）
+## 测试覆盖
 
-- 注册表：工具名格式、重复注册、缺失/多余参数、非 dict 参数；
+- 注册表：工具名格式、重复注册、缺失或多余参数、非 dict 参数；
 - 策略：未知工具、白名单、黑名单、`max_risk`、参数校验先于审批；
-- 审批：无 handler 拒绝、显式拒绝、handler 抛异常拒绝（均不执行工具）、批准执行一次、审批参数脱敏；
+- 审批：无 handler、显式拒绝、handler 抛异常时均不执行工具；批准时执行一次；审批参数脱敏；
 - 重试：瞬时错误指数退避后成功（`attempts=3`，sleep 序列 `[0.5, 1.0]`）、重试耗尽 `retries_exhausted`、非重试 `ToolError` 不重试、意外异常 `tool_exception` 不重试、写工具瞬时错误不重试；
 - 预算：`max_steps`、`max_tool_calls`（重试也计数）、`max_seconds`（假时钟推进）、`max_tokens`；
 - 审计：脱敏、截断、JSONL 导出结构；
-- planner：JSON 解析（含 fenced code block）、四种畸形回复、LLM 输出非法 → `planner_error`、拒绝后的 observation 回传。
+- planner：JSON 解析（含代码块包裹）、四种畸形回复、LLM 输出非法时返回 `planner_error`、拒绝后的 observation 回传。
 
-## 设计取舍与边界
+## 设计说明与限制
 
-- **为什么策略不在 Prompt 里**：Prompt 要求「不要调用危险工具」是可被诱导绕过的软约束；本项目把权限、预算、审批放在模型之外的代码层，模型只能提出动作，不能自己批准。
-- **写操作不自动重试**：重试的前提是幂等。对可能已经成功但响应超时的写调用，自动重试会制造重复副作用；要重试需显式设置 `retryable=True` 并配合幂等键（本项目未内置幂等键存储）。
-- **没有强制中断工具**：`max_seconds` 在步骤与尝试前检查；若某个工具函数本身阻塞不返回，本库无法抢占式中断。生产环境应把工具放到子进程 / 独立线程并设置超时强制终止。
-- **审批是同步回调**：未实现持久化审批队列、审批超时与多级审批；`approval_handler` 应自行处理这些。
-- **未实现**：跨进程/分布式预算、断点续跑与状态持久化、异步工具、真实 LLM 端到端评测、工具输出内容的安全过滤（如间接 prompt injection）。`JsonLLMPlanner` 只做 JSON 结构与动作类型校验，不保证模型选择的工具语义合理，这依赖工具白名单和审批兜底。
-- **roadmap**：幂等键存储、异步 runtime 与工具超时子进程隔离、OTel/OpenTelemetry 导出、审批 Web 控制台、与 LangGraph 节点包装的适配层。
-
-## 与简历方向的对应
-
-这个项目服务于简历中「Agent 工作流、工具调用、超时重试与降级、日志与指标监控」这些方向的公开可验证样例：不是再做一个聊天机器人，而是把 Agent 可靠落地时最容易出事的一层——**谁能调用什么、需要谁批准、失败怎么办、用完额度怎么办、事后怎么查**——做成可读、可测、可复用的代码。
+- 策略检查放在代码层而非提示词中。提示词无法可靠约束模型行为，权限、预算和审批需要由运行时强制执行。
+- 写操作默认不自动重试。对于可能已成功但响应超时的写调用，重试会带来重复副作用；需要重试时应显式设置 `retryable=True` 并配合幂等键（本库未内置幂等键存储）。
+- `max_seconds` 在步骤和尝试前检查，无法抢占式中断阻塞不返回的工具函数。生产环境应将工具放在子进程或独立线程中并设置强制超时。
+- 审批目前是同步回调，未实现持久化审批队列、审批超时与多级审批。
+- 未实现：跨进程或分布式预算、断点续跑与状态持久化、异步工具、真实 LLM 的端到端评测、工具输出内容的安全过滤（如间接 prompt injection）。`JsonLLMPlanner` 只做 JSON 结构和动作类型校验，不判断模型选择的工具是否合理。
+- 后续计划：幂等键存储、异步 runtime 与工具超时的子进程隔离、OpenTelemetry 导出、审批控制台、LangGraph 节点包装。
 
 ## License
 
