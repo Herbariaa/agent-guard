@@ -1,0 +1,99 @@
+"""Tool definitions and a registry with lightweight argument validation."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, Callable, Iterable
+
+from .types import RiskLevel
+
+_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolInfo:
+    name: str
+    description: str
+    risk: RiskLevel
+    required: tuple[str, ...]
+    optional: tuple[str, ...]
+    retryable: bool
+
+
+class Tool:
+    """A named, typed-by-convention function that an agent may call."""
+
+    def __init__(
+        self,
+        name: str,
+        fn: Callable[..., Any],
+        *,
+        description: str = "",
+        risk: RiskLevel = RiskLevel.READ_ONLY,
+        required: Iterable[str] = (),
+        optional: Iterable[str] = (),
+        retryable: bool | None = None,
+    ) -> None:
+        if not _NAME_RE.match(name):
+            raise ValueError("tool name must match ^[a-z][a-z0-9_]{1,47}$")
+        if not callable(fn):
+            raise TypeError("fn must be callable")
+        self.name = name
+        self.fn = fn
+        self.description = description
+        self.risk = RiskLevel(risk)
+        self.required = tuple(required)
+        self.optional = tuple(optional)
+        overlap = set(self.required) & set(self.optional)
+        if overlap:
+            raise ValueError(f"parameters cannot be both required and optional: {sorted(overlap)}")
+        # Read-only tools are retryable by default; anything with side effects is not.
+        self.retryable = (self.risk == RiskLevel.READ_ONLY) if retryable is None else bool(retryable)
+
+    def info(self) -> ToolInfo:
+        return ToolInfo(
+            name=self.name,
+            description=self.description,
+            risk=self.risk,
+            required=self.required,
+            optional=self.optional,
+            retryable=self.retryable,
+        )
+
+    def validate(self, args: Any) -> dict[str, Any]:
+        if not isinstance(args, dict):
+            raise ValueError("tool args must be an object/dict")
+        missing = [name for name in self.required if name not in args]
+        if missing:
+            raise ValueError(f"missing required args: {', '.join(missing)}")
+        allowed = set(self.required) | set(self.optional)
+        unknown = [name for name in args if name not in allowed]
+        if unknown:
+            raise ValueError(f"unknown args: {', '.join(str(name) for name in unknown)}")
+        return args
+
+    def invoke(self, args: dict[str, Any]) -> Any:
+        validated = self.validate(args)
+        return self.fn(**validated)
+
+
+class ToolRegistry:
+    def __init__(self, tools: Iterable[Tool] = ()) -> None:
+        self._tools: dict[str, Tool] = {}
+        for tool in tools:
+            self.register(tool)
+
+    def register(self, tool: Tool) -> None:
+        if tool.name in self._tools:
+            raise ValueError(f"tool already registered: {tool.name}")
+        self._tools[tool.name] = tool
+
+    def get(self, name: str) -> Tool | None:
+        return self._tools.get(name)
+
+    def names(self) -> list[str]:
+        return list(self._tools)
+
+    def infos(self) -> list[ToolInfo]:
+        return [tool.info() for tool in self._tools.values()]
