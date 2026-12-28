@@ -1,5 +1,6 @@
 """agent-guard: auditable guardrails (policy, approval, budget, retries) for tool-calling agents."""
 
+from .async_runtime import AsyncGuardedAgent
 from .planners import JsonLLMPlanner
 from .policy import ApprovalRequest, Budget, Policy
 from .registry import Tool, ToolInfo, ToolRegistry
@@ -22,6 +23,7 @@ from .types import (
 __all__ = [
     "AgentState",
     "ApprovalRequest",
+    "AsyncGuardedAgent",
     "Budget",
     "BudgetExceeded",
     "CallTool",
@@ -42,4 +44,4 @@ __all__ = [
     "TransientToolError",
     "redact",
 ]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

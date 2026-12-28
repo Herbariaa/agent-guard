@@ -21,4 +21,6 @@ jobs:
       - name: Test
         run: pytest -q
       - name: Demo smoke test
-        run: python examples/due_diligence_demo.py --approve-send
+        run: |
+          python examples/due_diligence_demo.py --approve-send
+          python examples/async_timeout_demo.py
