@@ -17,10 +17,11 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,langgraph]"
       - name: Test
         run: pytest -q
       - name: Demo smoke test
         run: |
           python examples/due_diligence_demo.py --approve-send
           python examples/async_timeout_demo.py
+          python examples/langgraph_approval_demo.py
