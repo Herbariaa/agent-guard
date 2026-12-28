@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
@@ -19,6 +20,7 @@ class ToolInfo:
     required: tuple[str, ...]
     optional: tuple[str, ...]
     retryable: bool
+    timeout_s: float | None = None
 
 
 class Tool:
@@ -34,6 +36,7 @@ class Tool:
         required: Iterable[str] = (),
         optional: Iterable[str] = (),
         retryable: bool | None = None,
+        timeout_s: float | None = None,
     ) -> None:
         if not _NAME_RE.match(name):
             raise ValueError("tool name must match ^[a-z][a-z0-9_]{1,47}$")
@@ -50,6 +53,9 @@ class Tool:
             raise ValueError(f"parameters cannot be both required and optional: {sorted(overlap)}")
         # Read-only tools are retryable by default; anything with side effects is not.
         self.retryable = (self.risk == RiskLevel.READ_ONLY) if retryable is None else bool(retryable)
+        if timeout_s is not None and timeout_s <= 0:
+            raise ValueError("timeout_s must be positive when set")
+        self.timeout_s = timeout_s
 
     def info(self) -> ToolInfo:
         return ToolInfo(
@@ -59,6 +65,7 @@ class Tool:
             required=self.required,
             optional=self.optional,
             retryable=self.retryable,
+            timeout_s=self.timeout_s,
         )
 
     def validate(self, args: Any) -> dict[str, Any]:
@@ -76,6 +83,14 @@ class Tool:
     def invoke(self, args: dict[str, Any]) -> Any:
         validated = self.validate(args)
         return self.fn(**validated)
+
+    async def ainvoke(self, args: dict[str, Any]) -> Any:
+        """Invoke the tool from an event loop; awaits coroutine tools."""
+        validated = self.validate(args)
+        result = self.fn(**validated)
+        if inspect.isawaitable(result):
+            return await result
+        return result
 
 
 class ToolRegistry:
