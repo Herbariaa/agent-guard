@@ -1,6 +1,6 @@
 # agent-guard
 
-面向工具调用型 Agent 的运行时检查库，提供工具注册与参数校验、风险分级、人工审批、运行预算、重试控制、单工具硬超时（异步运行时）、敏感信息脱敏和 JSONL 审计轨迹。
+面向工具调用型 Agent 的运行时检查库，提供工具注册与参数校验、风险分级、人工审批、运行预算、重试控制、幂等键存储、单工具硬超时（异步运行时）、敏感信息脱敏和 JSONL 审计轨迹。
 
 核心库只使用 Python 标准库，可以与任意 planner 或 LLM 客户端配合。示例中的公司、人员和数据均为虚构。
 
@@ -14,14 +14,14 @@ Agent 在调用工具时经常需要处理以下问题：
 - 循环无法停止，直到耗尽 token 或调用额度；
 - 排查问题时缺少结构化的调用记录。
 
-`agent-guard` 在 planner 和工具之间增加一层检查。所有工具调用都通过 `GuardedAgent` 执行，依次经过：注册表 → 策略 → 参数校验 → 审批 → 预算 → 重试 → 执行 → 审计轨迹。被策略拒绝的调用不会执行，而是作为 `ok=False` 的 `Observation` 返回给 planner，由 planner 调整后续动作或结束运行。
+`agent-guard` 在 planner 和工具之间增加一层检查。所有工具调用都通过 `GuardedAgent` 执行，依次经过：注册表 → 策略 → 参数校验 → 幂等键 → 审批 → 预算 → 重试 → 执行 → 审计轨迹。被策略拒绝的调用不会执行，而是作为 `ok=False` 的 `Observation` 返回给 planner，由 planner 调整后续动作或结束运行。
 
 ## 安装与快速开始
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
-pytest                                         # 37 个测试
+pip install -e ".[dev,langgraph]"              # 只跑核心测试可省略 langgraph extra
+pytest                                         # 74 个测试
 
 # 默认拒绝 send_memo 审批：生成备忘录，但不发送
 python examples/due_diligence_demo.py
@@ -31,6 +31,9 @@ python examples/due_diligence_demo.py --approve-send
 
 # 异步运行时：0.1s 超时的 async 工具被取消并释放资源，run 继续
 python examples/async_timeout_demo.py
+
+# LangGraph：节点内 interrupt 人工审批，Command(resume=...) 恢复；不需要 API Key
+python examples/langgraph_approval_demo.py
 ```
 
 基本用法：
@@ -59,7 +62,7 @@ print(result.status, result.answer, result.usage)
 
 ## 异步运行时与单工具硬超时
 
-`AsyncGuardedAgent` 在同一套护栏流程（策略 → 参数校验 → 审批 → 预算 → 重试 → 审计）之上，为**每次工具尝试**增加一个硬超时：
+`AsyncGuardedAgent` 在同一套护栏流程（策略 → 参数校验 → 幂等键 → 审批 → 预算 → 重试 → 审计）之上，为**每次工具尝试**增加一个硬超时：
 
 ```python
 import asyncio
@@ -101,12 +104,16 @@ flowchart TD
     B -->|CallTool| C[registry lookup<br/>unknown_tool]
     C --> D[policy<br/>allow/deny/max_risk]
     D --> E[validate args<br/>invalid_arguments]
-    E --> F{risk ≥ approval threshold?}
+    E --> K{idempotency_key_param?<br/>replay / conflict / in_progress / acquired}
+    K -->|replay| J
+    K -->|acquired| F{risk ≥ approval threshold?}
+    K -->|不参与| F
     F -->|是| G[approval_handler<br/>无 handler / 拒绝 / 异常 → approval_denied]
     F -->|否| H
     G -->|allowed| H[budget charge per attempt<br/>max_steps / max_tool_calls / max_seconds / max_tokens]
     H --> I[execute tool]
-    I -->|ok| J[Observation ok=True + trace]
+    I -->|ok| S[store result]
+    S --> J[Observation ok=True + trace]
     I -->|TransientToolError 且 tool.retryable| K[backoff → retry]
     K --> H
     I -->|其他错误| L[Observation ok=False + trace]
@@ -129,7 +136,56 @@ flowchart TD
 - **重试**：只有异常为 `TransientToolError`（`ToolError.retryable=True`）且 `tool.retryable=True` 时才重试。默认只有只读工具可重试；写工具即使抛出瞬时异常也只执行一次。每次重试都计入 `max_tool_calls`。超时不重试。
 - **预算**：`max_steps`、`max_tool_calls`、`max_seconds`、`max_tokens`。超限时整个 run 以 `budget_exhausted` 结束，`trace` 中记录触发的资源与上限，`usage` 给出实际消耗。
 - **错误回传**：策略拒绝、参数不合法、重试耗尽和未知工具都会作为 `Observation(error_code=...)` 返回给 planner，不直接抛出异常。
-- **审计轨迹**：事件包含 `seq`、UTC `ts`、`run_id`、`kind`，覆盖 `run_started`、`tool_call_requested`、`tool_attempt`、`tool_error`、`approval_requested`、`approval_resolved`、`tool_result`、`observation`、`budget_exhausted`、`planner_error`、`run_finished`。长字符串截断到 500 字符，密钥类字段与 `Bearer` token 会递归脱敏，`TraceRecorder.write_jsonl()` 可追加写文件。
+- **审计轨迹**：事件包含 `seq`、UTC `ts`、`run_id`、`kind`，覆盖 `run_started`、`tool_call_requested`、`tool_attempt`、`tool_error`、`approval_requested`、`approval_resolved`、`idempotency_acquired`、`idempotency_stored`、`idempotency_replay`、`idempotency_conflict`、`tool_result`、`observation`、`budget_exhausted`、`planner_error`、`run_finished`。长字符串截断到 500 字符，密钥类字段与 `Bearer` token 会递归脱敏，`TraceRecorder.write_jsonl()` 可追加写文件。
+
+## 幂等键与显式重试
+
+写操作默认不重试，也不会自动获得幂等保护。需要重试的写工具应显式设置 `retryable=True` 并声明一个幂等键参数，由业务传入稳定的键（例如业务单号）：
+
+```python
+from agent_guard import GuardedAgent, InMemoryIdempotencyStore, RiskLevel, Tool
+
+Tool(
+    "send_memo", send_memo_fn,
+    risk=RiskLevel.SIDE_EFFECT,
+    required=("recipient", "body"),
+    retryable=True,                              # 显式选择重试
+    idempotency_key_param="idempotency_key",     # 该参数自动成为必填的字符串参数
+)
+
+agent = GuardedAgent(              # AsyncGuardedAgent 使用同一参数
+    registry, planner,
+    idempotency_store=InMemoryIdempotencyStore(ttl_s=3600),
+)
+result = agent.run("发送备忘录")   # 键值由工具参数给出，回调会收到它
+```
+
+- **键的来源**：本库不生成键，只要求工具声明的参数存在且为非空字符串；`retryable=True` 时每次重试复用同一个键。没有声明 `idempotency_key_param` 的工具不参与幂等，行为与之前完全一致。
+- **指纹与冲突**：键与"工具名 + 最终参数"（去掉键参数本身，规范化 JSON 后取 SHA-256）绑定。同一键、同一调用返回缓存结果，`Observation(replayed=True, attempts=0)`，工具不执行、不二次审批；同一键但参数或工具不同返回 `idempotency_conflict`，不会静默复用旧结果。
+- **执行中与失败**：同名键的首个调用尚未结束时，并发调用返回 `idempotency_in_progress`；只有成功结果会被记录。参数校验失败、审批拒绝、重试耗尽、预算超限或超时都会释放占位，之后同一键可以重新执行。
+- **存储接口**：`IdempotencyStore` 定义 `acquire(key, fingerprint)` / `complete(key, result)` / `release(key)`，`acquire` 必须是原子操作；可接入 Redis 等共享存储实现跨进程幂等（本库只自带线程安全的进程内 `InMemoryIdempotencyStore`，支持 `ttl_s` 过期与 `max_entries` 淘汰最老的已完成记录，不淘汰执行中的记录）。每个 agent 默认持有独立的内存 store；同步与异步运行时共享接口，`replay` 也不重试。
+
+## LangGraph：节点内人工审批与恢复
+
+[`examples/langgraph_approval_demo.py`](examples/langgraph_approval_demo.py) 演示如何把"审批门"和 `GuardedAgent` 分别包装成 LangGraph 节点，不需要 LLM 或 API Key。安装 `pip install -e ".[langgraph]"` 后运行 `python examples/langgraph_approval_demo.py`，输出摘要：
+
+```text
+[deny] graph paused at interrupt: {"type": "approval_request", "tool": "send_memo", "risk": "side_effect", ...}
+[deny] status=completed answer=tool call was not completed
+  observation: ok=False error_code=approval_denied attempts=0 replayed=False approved=False
+  outbox size: 0
+[approve] ... observation: ok=True error_code=None attempts=1 replayed=False approved=True / outbox size: 1
+  trace kinds: run_started → tool_call_requested → idempotency_acquired → approval_requested → approval_resolved → tool_attempt → idempotency_stored → tool_result → observation → run_finished
+[duplicate-key] ... observation: ok=True error_code=None attempts=0 replayed=True approved=None / outbox size: 1
+```
+
+示例结构（`build_memo_graph(registry)` 返回已编译的图，默认使用 `InMemorySaver`）：
+
+- `approval_gate` 节点：工具风险达到 `Policy.approval_at_or_above` 时调用 `interrupt(prompt)` 暂停图；`prompt` 携带工具名、风险、脱敏后的参数（幂等键原样可见）和 `goal`。用 `graph.invoke(Command(resume={"approved": True/False}), config)` 恢复（也接受布尔值），无法识别的恢复值按拒绝处理。只读工具或 `approval_at_or_above=None` 直接放行。
+- `guarded_call` 节点：单动作确定性 planner 把请求交给 `GuardedAgent`，恢复得到的人工决定作为 `approval_handler` 传入，因此拒绝会记录为 agent-guard 的 `approval_denied`（`approved=False`），批准后工具只执行一次。参数校验、策略、预算、幂等和 trace 全部照常生效。
+- `interrupt()` 放在图节点里而不是 `approval_handler` 内：`GraphInterrupt` 是 `Exception` 子类，而 agent 的审批回调抛异常即按拒绝处理，放在回调里会被吞掉。需要自定义节点时沿用这个顺序即可。
+- 图状态 `MemoState` 的字段：`goal`、`action={"tool", "args"}`、`decision`、`status`、`answer`、`observations`、`trace`。
+- 跨进程恢复需要把 `checkpointer` 换成持久化实现，并把同一个 `idempotency_store` 分享给多次运行的图（示例用不同 `thread_id` + 同一共享 store 演示重复键只发送一次）。
 
 ## 示例：尽调资料核查助手
 
@@ -173,11 +229,13 @@ agent_guard/
   registry.py   Tool / ToolRegistry / 参数校验
   runtime.py    GuardedAgent：同步主循环与 _execute 检查链路
   async_runtime.py  AsyncGuardedAgent：异步主循环、每工具超时、任务取消与 daemon 线程
+  idempotency.py  IdempotencyStore / InMemoryIdempotencyStore / fingerprint_call
   trace.py      redact / TraceRecorder（JSONL 导出）
   planners.py   JsonLLMPlanner
 examples/due_diligence_demo.py
 examples/async_timeout_demo.py
-tests/          37 个测试
+examples/langgraph_approval_demo.py   LangGraph 节点：interrupt 审批 + 恢复（可选依赖，离线）
+tests/          74 个测试（未安装 langgraph 时其中 17 个自动跳过）
 ```
 
 ## 测试覆盖
@@ -188,17 +246,19 @@ tests/          37 个测试
 - 重试：瞬时错误指数退避后成功（`attempts=3`，sleep 序列 `[0.5, 1.0]`）、重试耗尽 `retries_exhausted`、非重试 `ToolError` 不重试、意外异常 `tool_exception` 不重试、写工具瞬时错误不重试；
 - 预算：`max_steps`、`max_tool_calls`（重试也计数）、`max_seconds`（假时钟推进）、`max_tokens`；
 - 异步运行时：协程与同步工具混用、async planner、async 审批器（批准/异常时关闭）、超时取消与 `finally` 清理、超时不重试、单工具超时覆盖默认值、阻塞线程超时后 run 立即继续、带退避的异步重试、超时参数校验；
+- 幂等键：声明键参数不改变"默认不重试"、同键重放（含跨 agent 复用 store、同步与异步运行时）、同键不同参数/工具冲突、执行中 `idempotency_in_progress`、失败/拒绝/超时/重试耗尽后释放占位、TTL 过期、`max_entries` 淘汰不驱逐执行中记录、并发线程只有一个获得占位、自定义 `IdempotencyStore` 与运行时交互；
+- LangGraph 示例：`interrupt` 暂停且不执行、拒绝恢复得到 `approval_denied`、批准只执行一次、重复业务键在不同线程重放、同键改参数冲突、只读工具/无审批阈值不触发 interrupt、无法识别的恢复值按拒绝、跨图共享 checkpointer 与 store 恢复；
 - 审计：脱敏、截断、JSONL 导出结构；
 - planner：JSON 解析（含代码块包裹）、四种畸形回复、LLM 输出非法时返回 `planner_error`、拒绝后的 observation 回传。
 
 ## 设计说明与限制
 
 - 策略检查放在代码层而非提示词中。提示词无法可靠约束模型行为，权限、预算和审批需要由运行时强制执行。
-- 写操作默认不自动重试。对于可能已成功但响应超时的写调用，重试会带来重复副作用；需要重试时应显式设置 `retryable=True` 并配合幂等键（本库未内置幂等键存储）。
+- 写操作默认不自动重试。对于可能已成功但响应超时的写调用，重试会带来重复副作用；需要重试时应显式设置 `retryable=True` 并声明 `idempotency_key_param`。幂等只在同一份 `IdempotencyStore` 内生效：默认的内存 store 是进程内状态，进程崩溃或换实例后不保证去重，跨进程需要实现共享存储（如 Redis）并保证 `acquire` 原子性；`release` 失败后键会一直处于 `in_progress` 直到被淘汰/重启。
 - 同步 `GuardedAgent` 的 `max_seconds` 只在步骤与尝试前检查，无法抢占式中断阻塞中的工具。需要单次调用级期限时使用 `AsyncGuardedAgent`：协程工具会被真正取消并清理；同步工具运行在 daemon 线程中，超时后 run 继续但线程无法被 Python 强制终止，需要强隔离时请用子进程运行工具。
-- 审批目前是同步回调，未实现持久化审批队列、审批超时与多级审批。
+- 审批目前是同步回调，未实现持久化审批队列、审批超时与多级审批；LangGraph 示例展示了用节点 `interrupt` + checkpointer 实现可恢复审批的一种方式，但示例本身只用内存 checkpointer 和内存 store。
 - 未实现：跨进程或分布式预算、断点续跑与状态持久化、同步工具的强制终止（需子进程隔离）、真实 LLM 的端到端评测、工具输出内容的安全过滤（如间接 prompt injection）。`JsonLLMPlanner` 只做 JSON 结构和动作类型校验，不判断模型选择的工具是否合理。
-- 后续计划：幂等键存储、同步工具的子进程隔离、OpenTelemetry 导出、审批控制台、LangGraph 节点包装。
+- 后续计划：共享存储的 `IdempotencyStore` 参考实现、同步工具的子进程隔离、OpenTelemetry 导出、审批控制台。
 
 ## License
 

@@ -31,6 +31,7 @@ class ToolOutcome:
     attempts: int = 0
     approved: bool | None = None
     duration_ms: float = 0.0
+    replayed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -67,6 +68,7 @@ class Observation:
     error_message: str = ""
     attempts: int = 0
     approved: bool | None = None
+    replayed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

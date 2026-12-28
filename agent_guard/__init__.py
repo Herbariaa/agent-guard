@@ -1,6 +1,12 @@
 """agent-guard: auditable guardrails (policy, approval, budget, retries) for tool-calling agents."""
 
 from .async_runtime import AsyncGuardedAgent
+from .idempotency import (
+    IdempotencyRecord,
+    IdempotencyReservation,
+    IdempotencyStore,
+    InMemoryIdempotencyStore,
+)
 from .planners import JsonLLMPlanner
 from .policy import ApprovalRequest, Budget, Policy
 from .registry import Tool, ToolInfo, ToolRegistry
@@ -29,6 +35,10 @@ __all__ = [
     "CallTool",
     "Finish",
     "GuardedAgent",
+    "IdempotencyRecord",
+    "IdempotencyReservation",
+    "IdempotencyStore",
+    "InMemoryIdempotencyStore",
     "JsonLLMPlanner",
     "Observation",
     "PlannerError",
@@ -44,4 +54,4 @@ __all__ = [
     "TransientToolError",
     "redact",
 ]
-__version__ = "0.2.0"
+__version__ = "0.3.0"

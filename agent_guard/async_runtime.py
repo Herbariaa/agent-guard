@@ -25,6 +25,12 @@ import threading
 import time
 from typing import Any, Callable
 
+from .idempotency import (
+    IdempotencyReservation,
+    IdempotencyStore,
+    InMemoryIdempotencyStore,
+    fingerprint_call,
+)
 from .policy import ApprovalRequest, Budget, Policy
 from .registry import Tool, ToolInfo, ToolRegistry
 from .trace import TraceRecorder, redact
@@ -76,6 +82,7 @@ class AsyncGuardedAgent:
         budget: Budget | None = None,
         approval_handler: ApprovalHandler | None = None,
         trace: TraceRecorder | None = None,
+        idempotency_store: IdempotencyStore | None = None,
         tool_timeout_s: float = 30.0,
         cleanup_grace_s: float = 0.1,
         clock: Callable[[], float] = time.monotonic,
@@ -91,6 +98,9 @@ class AsyncGuardedAgent:
         self.budget = budget or Budget()
         self.approval_handler = approval_handler
         self.trace = trace or TraceRecorder()
+        self.idempotency_store: IdempotencyStore = (
+            idempotency_store if idempotency_store is not None else InMemoryIdempotencyStore()
+        )
         self.tool_timeout_s = float(tool_timeout_s)
         self.cleanup_grace_s = float(cleanup_grace_s)
         self.clock = clock
@@ -131,6 +141,7 @@ class AsyncGuardedAgent:
                         error_message=outcome.error_message,
                         attempts=outcome.attempts,
                         approved=outcome.approved,
+                        replayed=outcome.replayed,
                     )
                 )
                 self.trace.record(
@@ -204,6 +215,37 @@ class AsyncGuardedAgent:
         self.trace.record("approval_resolved", step=step, tool=name, approved=granted, reason=reason)
         return granted, reason
 
+    def _reserve_idempotency(
+        self, tool: Tool, name: str, args: Any, step: int
+    ) -> tuple[str | None, IdempotencyReservation | None]:
+        key_param = tool.idempotency_key_param
+        if key_param is None:
+            return None, None
+        key = args[key_param]
+        fingerprint = fingerprint_call(name, args, exclude=(key_param,))
+        reservation = self.idempotency_store.acquire(key, fingerprint)
+        if reservation.status == "acquired":
+            self.trace.record("idempotency_acquired", step=step, tool=name, key=key)
+        return key, reservation
+
+    def _idempotency_rejected(
+        self, name: str, key: str, reservation: IdempotencyReservation, started: float, step: int
+    ) -> ToolOutcome:
+        if reservation.status == "conflict":
+            code = "idempotency_conflict"
+            reason = "payload_mismatch"
+            message = (
+                f"idempotency key {key!r} was already used for a different tool or arguments"
+            )
+        else:
+            code = "idempotency_in_progress"
+            reason = "in_progress"
+            message = f"idempotency key {key!r} is already in progress"
+        self.trace.record(
+            "idempotency_conflict", step=step, tool=name, key=key, reason=reason, error_code=code
+        )
+        return self._rejected(name, code, message, started)
+
     async def _execute(self, name: str, args: Any, step: int) -> ToolOutcome:
         started = self.clock()
         self.trace.record("tool_call_requested", step=step, tool=name, args=redact(args))
@@ -233,25 +275,96 @@ class AsyncGuardedAgent:
         except ValueError as exc:
             return self._rejected(name, "invalid_arguments", str(exc), started)
 
+        idem_key, reservation = self._reserve_idempotency(tool, name, args, step)
+        if reservation is not None:
+            if reservation.status == "replay":
+                record = reservation.record
+                self.trace.record("idempotency_replay", step=step, tool=name, key=idem_key)
+                return ToolOutcome(
+                    tool=name,
+                    ok=True,
+                    result=record.result if record is not None else None,
+                    attempts=0,
+                    duration_ms=round((self.clock() - started) * 1000.0, 3),
+                    replayed=True,
+                )
+            if reservation.status in ("conflict", "in_progress"):
+                return self._idempotency_rejected(name, idem_key or "", reservation, started, step)
+
         approved: bool | None = None
         if self.policy.requires_approval(tool.risk):
             granted, reason = await self._approve(tool, name, step, args)
             approved = granted
             if not granted:
+                if idem_key is not None:
+                    self.idempotency_store.release(idem_key)
                 return self._rejected(
                     name, "approval_denied", f"approval denied: {reason}", started, approved=False
                 )
 
         timeout_s = tool.timeout_s if tool.timeout_s is not None else self.tool_timeout_s
         max_attempts = 1 + (self.policy.max_retries if tool.retryable else 0)
-        for attempt in range(1, max_attempts + 1):
-            self.budget.charge_tool_call()
-            self.budget.check_time(self.clock())
-            self.trace.record(
-                "tool_attempt", step=step, tool=name, attempt=attempt, timeout_s=timeout_s
-            )
-            try:
-                result = await self._invoke_with_timeout(tool, args, timeout_s)
+        stored = False
+        try:
+            for attempt in range(1, max_attempts + 1):
+                self.budget.charge_tool_call()
+                self.budget.check_time(self.clock())
+                self.trace.record(
+                    "tool_attempt", step=step, tool=name, attempt=attempt, timeout_s=timeout_s
+                )
+                try:
+                    result = await self._invoke_with_timeout(tool, args, timeout_s)
+                except _ToolTimeout as exc:
+                    self.trace.record(
+                        "tool_timeout",
+                        step=step,
+                        tool=name,
+                        attempt=attempt,
+                        error_type="TimeoutError",
+                        timeout_s=exc.timeout_s,
+                        retryable=False,
+                    )
+                    return ToolOutcome(
+                        tool=name,
+                        ok=False,
+                        error_code="tool_timeout",
+                        error_message=str(exc),
+                        attempts=attempt,
+                        approved=approved,
+                        duration_ms=round((self.clock() - started) * 1000.0, 3),
+                    )
+                except Exception as exc:
+                    retryable = isinstance(exc, ToolError) and bool(exc.retryable) and tool.retryable
+                    self.trace.record(
+                        "tool_error",
+                        step=step,
+                        tool=name,
+                        attempt=attempt,
+                        error_type=type(exc).__name__,
+                        message=redact(str(exc)),
+                        retryable=retryable,
+                    )
+                    if retryable and attempt < max_attempts:
+                        delay = self.policy.retry_backoff_s * (2 ** (attempt - 1))
+                        if delay > 0:
+                            slept = self.sleeper(delay)
+                            if inspect.isawaitable(slept):
+                                await slept
+                        continue
+                    code = "retries_exhausted" if retryable else "tool_error"
+                    return ToolOutcome(
+                        tool=name,
+                        ok=False,
+                        error_code=code,
+                        error_message=str(exc),
+                        attempts=attempt,
+                        approved=approved,
+                        duration_ms=round((self.clock() - started) * 1000.0, 3),
+                    )
+                if idem_key is not None:
+                    self.idempotency_store.complete(idem_key, result)
+                    stored = True
+                    self.trace.record("idempotency_stored", step=step, tool=name, key=idem_key)
                 duration = round((self.clock() - started) * 1000.0, 3)
                 self.trace.record(
                     "tool_result",
@@ -270,55 +383,9 @@ class AsyncGuardedAgent:
                     approved=approved,
                     duration_ms=duration,
                 )
-            except _ToolTimeout as exc:
-                self.trace.record(
-                    "tool_timeout",
-                    step=step,
-                    tool=name,
-                    attempt=attempt,
-                    error_type="TimeoutError",
-                    timeout_s=exc.timeout_s,
-                    retryable=False,
-                )
-                return ToolOutcome(
-                    tool=name,
-                    ok=False,
-                    error_code="tool_timeout",
-                    error_message=str(exc),
-                    attempts=attempt,
-                    approved=approved,
-                    duration_ms=round((self.clock() - started) * 1000.0, 3),
-                )
-            except Exception as exc:
-                retryable = isinstance(exc, ToolError) and bool(exc.retryable) and tool.retryable
-                self.trace.record(
-                    "tool_error",
-                    step=step,
-                    tool=name,
-                    attempt=attempt,
-                    error_type=type(exc).__name__,
-                    message=redact(str(exc)),
-                    retryable=retryable,
-                )
-                if retryable and attempt < max_attempts:
-                    delay = self.policy.retry_backoff_s * (2 ** (attempt - 1))
-                    if delay > 0:
-                        slept = self.sleeper(delay)
-                        if inspect.isawaitable(slept):
-                            await slept
-                    continue
-                code = "retries_exhausted" if retryable else "tool_error"
-                return ToolOutcome(
-                    tool=name,
-                    ok=False,
-                    error_code=code,
-                    error_message=str(exc),
-                    attempts=attempt,
-                    approved=approved,
-                    duration_ms=round((self.clock() - started) * 1000.0, 3),
-                )
-        raise PlannerError("unreachable: tool execution loop exited without a result")
-
+        finally:
+            if idem_key is not None and not stored:
+                self.idempotency_store.release(idem_key)
     async def _invoke_with_timeout(self, tool: Tool, args: Any, timeout_s: float) -> Any:
         if _is_async_callable(tool.fn):
             return await self._invoke_coroutine(tool, args, timeout_s)

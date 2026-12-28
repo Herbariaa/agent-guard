@@ -21,6 +21,7 @@ class ToolInfo:
     optional: tuple[str, ...]
     retryable: bool
     timeout_s: float | None = None
+    idempotency_key_param: str | None = None
 
 
 class Tool:
@@ -37,6 +38,7 @@ class Tool:
         optional: Iterable[str] = (),
         retryable: bool | None = None,
         timeout_s: float | None = None,
+        idempotency_key_param: str | None = None,
     ) -> None:
         if not _NAME_RE.match(name):
             raise ValueError("tool name must match ^[a-z][a-z0-9_]{1,47}$")
@@ -56,6 +58,13 @@ class Tool:
         if timeout_s is not None and timeout_s <= 0:
             raise ValueError("timeout_s must be positive when set")
         self.timeout_s = timeout_s
+        if idempotency_key_param is not None and (
+            not isinstance(idempotency_key_param, str) or not idempotency_key_param.strip()
+        ):
+            raise ValueError("idempotency_key_param must be a non-empty parameter name")
+        # Declaring an idempotency key does NOT make a write tool retryable;
+        # retryable must still be opted into explicitly.
+        self.idempotency_key_param = idempotency_key_param
 
     def info(self) -> ToolInfo:
         return ToolInfo(
@@ -66,18 +75,29 @@ class Tool:
             optional=self.optional,
             retryable=self.retryable,
             timeout_s=self.timeout_s,
+            idempotency_key_param=self.idempotency_key_param,
         )
 
     def validate(self, args: Any) -> dict[str, Any]:
         if not isinstance(args, dict):
             raise ValueError("tool args must be an object/dict")
-        missing = [name for name in self.required if name not in args]
+        key_param = self.idempotency_key_param
+        required = self.required
+        if key_param is not None and key_param not in required:
+            required = required + (key_param,)
+        missing = [name for name in required if name not in args]
         if missing:
             raise ValueError(f"missing required args: {', '.join(missing)}")
         allowed = set(self.required) | set(self.optional)
+        if key_param is not None:
+            allowed.add(key_param)
         unknown = [name for name in args if name not in allowed]
         if unknown:
             raise ValueError(f"unknown args: {', '.join(str(name) for name in unknown)}")
+        if key_param is not None:
+            key = args[key_param]
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError(f"{key_param} must be a non-empty string")
         return args
 
     def invoke(self, args: dict[str, Any]) -> Any:
